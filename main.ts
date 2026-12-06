@@ -19,8 +19,77 @@
 import { createInterface } from "node:readline";
 
 const P = 1_000_000_000_000n; // pBTC per BTC (10^12)
-const STEP_MS = 900_000; // 15 minutes
 const ASSET_ORDER = ["ETH", "SOL", "RAY"];
+
+// ---- strategy constants (single source; values are the tuned v3 set) ----
+
+const STEP_MS = 900_000; // 15 minutes
+const WIN_LONG = 96; // trend window (24h)
+const WIN_MID = 48; // rotation / freshness window (12h)
+const WIN_SHORT = 32; // probe momentum window (8h)
+const WIN_FAST = 16; // fast filter window (4h)
+const FRESH_LONG = 48; // entry freshness: prior closes that must be beaten
+const FRESH_SHORT = 24; // scale / add-on freshness window
+const MIN_ORDER_PCT = 20; // engine minimum order size, % of holdings
+const FEE_NUM = 9970n; // 0.3% fee: keep 9970/10000
+const FEE_DEN = 10000n;
+
+// entry gates
+const GATE96 = 0.04; // Tier B: leader 96-candle momentum floor
+const SPREAD = 0.03; // Tier B: leader must beat the basket by this much
+const Z_GATE = 2.0; // Tier B: volatility-scaled z floor in weak breadth
+const RS_B96 = 0.02; // z gate is active only while basket96 < this
+const EXIT_PEAK_M96 = 0.05; // re-entry below the exit peak needs this momentum
+const DIRECT_PCT = 88; // Tier B position size, % of holdings
+const B2_M96 = 0.04; // basket tier: leader momentum floor
+const B2_SECOND = 0.035; // basket tier: second asset momentum floor
+const B2_PCT1 = 55; // basket tier: leader size
+const B2_PCT2 = 35; // basket tier: second asset size
+const FAST_GATE = -0.002; // no entry while 16-candle momentum is below this
+const NO_ENTRY_AFTER = 278; // last step that may open a position
+const MAX_ENTRIES = 3; // churn budget: positions per run
+const EXCEPTIONAL_M96 = 0.08; // momentum that overrides the churn budget
+const LATE_STEP = 260; // late window: gates tighten from here
+const LATE_MULT = 1.3; // late-window gate multiplier
+const FAIL_STEP = 0.6; // gate increase per failed exit
+const FAIL_CAP = 3.0; // cap on the fail-driven gate multiplier
+
+// probe (stage 1) management
+const PROBE_STOP = 0.02; // probe stop: unrealised loss or m32 collapse
+const PROBE_SCALE_UNREAL = 0.01; // probe scales to full at this gain
+const PROBE_SCALE_PCT = 55; // probe scale-up size
+
+// exits and position management
+const BANK_AT = 0.05; // bank part of the position at this gain
+const BANK_FRAC = 0.5; // fraction of the position banked
+const TRAIL_BASE = 0.09; // trailing stop behind the peak close
+const TRAIL_SHRINK_FROM = 0.06; // trail starts tightening past this gain
+const TRAIL_SHRINK = 0.6; // trail tightening per unit of extra gain
+const TRAIL_FLOOR = 0.03; // tightest the trail may become
+const BANK_TRAIL = 0.035; // trail cap once banked
+const HARD_STOP = 0.025; // exit at this unrealised loss
+const MOM_EXIT48 = -0.015; // exit when 48-candle momentum falls below this
+const MOM_EXIT_UNTIL = 272; // momentum exit only before this step
+const ROT_MARGIN = 0.03; // rotation: rival leader48 must lead by this much
+const ROT_MY_MAX = 0.01; // rotation: own leader48 must be below this
+const ROT_UNTIL = 250; // rotation only before this step
+const ADD_ON_UNREAL = 0.04; // add once at this gain on fresh strength
+const ADD_ON_PCT = 25; // add-on size
+const COOL = 6; // cooldown steps after an exit
+const ROT_COOL = 2; // shorter cooldown after a rotation exit
+
+// equity protection
+const LOCK_ARM = 1.05; // equity lock arms once peak equity passes this
+const LOCK_TRAIL = 0.01; // lock triggers this far below the equity peak
+const LOCK_COOL = 20; // lock duration in steps
+const LOCK_FOREVER = 999; // late bank: lock entry for the rest of the run
+const LATE_BANK_STEP = 240; // late bank window opens here
+const LATE_BANK_EQ = 1.04; // late bank keeps equity at or above this
+
+// guarantee trade (the bar needs at least one filled trade)
+const GUARANTEE_STEP = 250; // buy ETH here if nothing has traded yet
+const GUARANTEE_PCT = 20; // guarantee position size
+const GUARANTEE_HOLD_STEPS = 2; // sell the guarantee position this many steps later
 
 type Decision = { action: "hold" } | { action: "buy" | "sell"; pct: number };
 
@@ -104,7 +173,7 @@ function resolvePending(s: AssetState, t: number, open: bigint): void {
   if (t !== order.decidedAt + STEP_MS) return;
   if (order.side === "buy") {
     const spend = order.amount;
-    const q = ((spend * 9970n) / 10000n) * P / open;
+    const q = ((spend * FEE_NUM) / FEE_DEN) * P / open;
     if (q === 0n) return;
     const px = Number(open) / 1e12;
     if (s.qty === 0n || s.entryPx === undefined) {
@@ -120,7 +189,7 @@ function resolvePending(s: AssetState, t: number, open: bigint): void {
   } else {
     const amount = order.amount;
     s.qty -= amount;
-    cash += (valueOf(amount, open) * 9970n) / 10000n;
+    cash += (valueOf(amount, open) * FEE_NUM) / FEE_DEN;
     trades += 1;
     if (s.qty <= 0n) {
       s.qty = 0n;
@@ -138,7 +207,7 @@ function buy(s: AssetState, t: number, pctIn: number, E: bigint): Decision {
     const cap = Math.trunc((100 * Number(cash)) / Number(E)) - 1;
     pct = Math.min(pct, Math.max(0, cap));
   }
-  if (pct < 20) return { action: "hold" };
+  if (pct < MIN_ORDER_PCT) return { action: "hold" };
   const spend = (E * BigInt(pct)) / 100n;
   let waiting = 0n;
   for (const other of assets.values()) {
@@ -256,20 +325,20 @@ function decide(asset: string, t: number, open: bigint, close: bigint): Decision
     return sellAll(s, t, E);
   }
 
-  if (step >= lockedUntil && eqPeak > 1.05 && eq < eqPeak * 0.99) {
-    lockedUntil = step + 20;
+  if (step >= lockedUntil && eqPeak > LOCK_ARM && eq < eqPeak * (1 - LOCK_TRAIL)) {
+    lockedUntil = step + LOCK_COOL;
     eqPeak = eq;
     if (held) return sellAll(s, t, E);
   }
   if (held && step < lockedUntil) return sellAll(s, t, E);
 
   const xs = s.closes;
-  const m96 = momentum(xs, 96);
-  const m48 = momentum(xs, 48);
-  const m32 = momentum(xs, 32);
-  const m16 = momentum(xs, 16);
-  const rank48 = rankBy(48);
-  const rank96 = rankBy(96);
+  const m96 = momentum(xs, WIN_LONG);
+  const m48 = momentum(xs, WIN_MID);
+  const m32 = momentum(xs, WIN_SHORT);
+  const m16 = momentum(xs, WIN_FAST);
+  const rank48 = rankBy(WIN_MID);
+  const rank96 = rankBy(WIN_LONG);
   const top48 = argmax(rank48);
   const top96 = argmax(rank96);
   const basket96 = basketMomentum96(rank96);
@@ -280,135 +349,137 @@ function decide(asset: string, t: number, open: bigint, close: bigint): Decision
 
     if (s.stage === 1) {
       // probe / guarantee position: tight stop, scale on strength
-      if (unreal < -0.02 || (m32 !== null && m32 < -0.02)) {
+      if (unreal < -PROBE_STOP || (m32 !== null && m32 < -PROBE_STOP)) {
         fails += 1;
-        coolUntil = step + 6;
+        coolUntil = step + COOL;
         return sellAll(s, t, E);
       }
-      if (unreal >= 0.01 && freshHigh(xs, 24) && step < 278) {
+      if (unreal >= PROBE_SCALE_UNREAL && freshHigh(xs, FRESH_SHORT) && step < NO_ENTRY_AFTER) {
         s.stage = 2;
-        return buy(s, t, 55, E);
+        return buy(s, t, PROBE_SCALE_PCT, E);
       }
       return { action: "hold" };
     }
 
     // late-window bank: keep a good result instead of risking it
-    if (step >= 240 && eq >= 1.04) {
-      lockedUntil = 999;
+    if (step >= LATE_BANK_STEP && eq >= LATE_BANK_EQ) {
+      lockedUntil = LOCK_FOREVER;
       return sellAll(s, t, E);
     }
 
     // bank half the position once at +5%
-    if (!s.banked && unreal >= 0.05) {
+    if (!s.banked && unreal >= BANK_AT) {
       s.banked = true;
       const posFrac = E > 0n ? Number(valueOf(s.qty, s.latest)) / Number(E) : 0;
-      const pct = Math.trunc(100 * posFrac * 0.5);
-      if (pct >= 20) return sellPct(s, t, pct, E);
+      const pct = Math.trunc(100 * posFrac * BANK_FRAC);
+      if (pct >= MIN_ORDER_PCT) return sellPct(s, t, pct, E);
       return { action: "hold" };
     }
 
-    let trail = 0.09;
-    if (unreal > 0.06) trail = Math.max(0.03, 0.09 - 0.6 * (unreal - 0.06));
-    if (s.banked) trail = Math.min(trail, 0.035);
+    let trail = TRAIL_BASE;
+    if (unreal > TRAIL_SHRINK_FROM) {
+      trail = Math.max(TRAIL_FLOOR, TRAIL_BASE - TRAIL_SHRINK * (unreal - TRAIL_SHRINK_FROM));
+    }
+    if (s.banked) trail = Math.min(trail, BANK_TRAIL);
 
     let exitNow = false;
     let rotate = false;
     if (closeF < peak * (1 - trail)) {
       exitNow = true;
-    } else if (unreal < -0.025) {
+    } else if (unreal < -HARD_STOP) {
       exitNow = true;
-    } else if (m48 !== null && m48 < -0.015 && step < 272) {
+    } else if (m48 !== null && m48 < MOM_EXIT48 && step < MOM_EXIT_UNTIL) {
       exitNow = true;
     } else if (
       top48 !== null &&
       top48 !== asset &&
       rank48.has(asset) &&
-      (rank48.get(top48) as number) > (rank48.get(asset) as number) + 0.03 &&
-      (rank48.get(asset) as number) < 0.01 &&
-      step < 250
+      (rank48.get(top48) as number) > (rank48.get(asset) as number) + ROT_MARGIN &&
+      (rank48.get(asset) as number) < ROT_MY_MAX &&
+      step < ROT_UNTIL
     ) {
       exitNow = true;
       rotate = true;
     }
     if (exitNow) {
       if (unreal < 0) fails += 1;
-      coolUntil = step + (rotate ? 2 : 6);
+      coolUntil = step + (rotate ? ROT_COOL : COOL);
       s.banked = false;
       return sellAll(s, t, E);
     }
 
-    if (s.stage === 2 && unreal >= 0.04 && freshHigh(xs, 24) && step < 278) {
+    if (s.stage === 2 && unreal >= ADD_ON_UNREAL && freshHigh(xs, FRESH_SHORT) && step < NO_ENTRY_AFTER) {
       s.stage = 3;
-      return buy(s, t, 25, E);
+      return buy(s, t, ADD_ON_PCT, E);
     }
     return { action: "hold" };
   }
 
   // ---- flat: entries ----------------------------------------------------
 
-  if (trades === 0 && !guaranteeDone && step >= 250 && asset === "ETH") {
+  if (trades === 0 && !guaranteeDone && step >= GUARANTEE_STEP && asset === "ETH") {
     guaranteeDone = true;
-    guaranteeSellStep = step + 2;
-    return buy(s, t, 20, E);
+    guaranteeSellStep = step + GUARANTEE_HOLD_STEPS;
+    return buy(s, t, GUARANTEE_PCT, E);
   }
   if (step < coolUntil || step < lockedUntil) return { action: "hold" };
 
   if (basketSecond === asset && s.qty === 0n && s.pending === undefined) {
     basketSecond = null;
     s.stage = 2;
-    return buy(s, t, 35, E);
+    return buy(s, t, B2_PCT2, E);
   }
 
   for (const other of assets.values()) {
     if (other.qty > 0n) return { action: "hold" };
   }
-  if (step >= 278) return { action: "hold" };
-  if (m16 !== null && m16 < -0.002) return { action: "hold" };
+  if (step >= NO_ENTRY_AFTER) return { action: "hold" };
+  if (m16 !== null && m16 < FAST_GATE) return { action: "hold" };
 
-  let gateMult = step >= 260 ? 1.3 : 1.0;
-  gateMult *= Math.min(3.0, 1.0 + 0.6 * fails);
-  const exceptional = m96 !== null && m96 >= 0.08;
-  if (entries >= 3 && !exceptional) return { action: "hold" };
+  let gateMult = step >= LATE_STEP ? LATE_MULT : 1.0;
+  gateMult *= Math.min(FAIL_CAP, 1.0 + FAIL_STEP * fails);
+  const exceptional = m96 !== null && m96 >= EXCEPTIONAL_M96;
+  if (entries >= MAX_ENTRIES && !exceptional) return { action: "hold" };
 
   // Tier B: selective leader entry. A failed inner check falls
   // through to the basket tier instead of blocking it.
-  if (m96 !== null && asset === top96 && m96 >= 0.04 * gateMult) {
+  if (m96 !== null && asset === top96 && m96 >= GATE96 * gateMult) {
     let ok = true;
-    if (basket96 === null || m96 - basket96 < 0.03) ok = false;
+    if (basket96 === null || m96 - basket96 < SPREAD) ok = false;
     if (ok) {
-      const zActive = basket96 === null || basket96 < 0.02;
+      const zActive = basket96 === null || basket96 < RS_B96;
       if (zActive) {
-        const sigma = volatility(xs, 96);
+        const sigma = volatility(xs, WIN_LONG);
         if (sigma === null || sigma <= 0) {
           ok = false;
         } else {
-          const z = m96 / (sigma * Math.sqrt(96));
-          if (z < 2.0 * gateMult) ok = false;
+          const z = m96 / (sigma * Math.sqrt(WIN_LONG));
+          if (z < Z_GATE * gateMult) ok = false;
         }
       }
     }
-    if (ok && xs.length > 48 && closeF < priorHigh(xs, 48)) ok = false;
-    if (ok && s.exitPeak !== undefined && closeF < s.exitPeak && m96 < 0.05) ok = false;
+    if (ok && xs.length > FRESH_LONG && closeF < priorHigh(xs, FRESH_LONG)) ok = false;
+    if (ok && s.exitPeak !== undefined && closeF < s.exitPeak && m96 < EXIT_PEAK_M96) ok = false;
     if (ok) {
       s.stage = 2;
-      return buy(s, t, 88, E);
+      return buy(s, t, DIRECT_PCT, E);
     }
   }
 
   // Basket tier: two leaders trending together, split position.
-  if (m96 !== null && asset === top96 && m96 >= 0.04 * gateMult) {
+  if (m96 !== null && asset === top96 && m96 >= B2_M96 * gateMult) {
     const others: string[] = [];
     for (const [name, v] of rank96) {
-      if (name !== asset && v >= 0.035) others.push(name);
+      if (name !== asset && v >= B2_SECOND) others.push(name);
     }
-    if (others.length > 0 && freshHigh(xs, 48)) {
+    if (others.length > 0 && freshHigh(xs, FRESH_LONG)) {
       let second = others[0];
       for (const name of others) {
         if ((rank96.get(name) as number) > (rank96.get(second) as number)) second = name;
       }
       s.stage = 2;
       basketSecond = second;
-      return buy(s, t, 55, E);
+      return buy(s, t, B2_PCT1, E);
     }
     return { action: "hold" };
   }
@@ -425,12 +496,32 @@ rl.on("line", (line: string) => {
   let answer: Decision = { action: "hold" };
   try {
     const msg = JSON.parse(line) as {
-      asset: string;
-      t: number;
-      open: string;
-      close: string;
+      asset?: unknown;
+      t?: unknown;
+      open?: unknown;
+      close?: unknown;
     };
-    answer = decide(msg.asset, msg.t, BigInt(msg.open), BigInt(msg.close));
+    // Guard: a malformed line (missing or mistyped required fields)
+    // is answered with a hold instead of reaching the strategy.
+    const valid =
+      typeof msg === "object" &&
+      msg !== null &&
+      typeof msg.asset === "string" &&
+      msg.asset.length > 0 &&
+      typeof msg.t === "number" &&
+      Number.isFinite(msg.t) &&
+      typeof msg.open === "string" &&
+      /^[0-9]+$/.test(msg.open) &&
+      typeof msg.close === "string" &&
+      /^[0-9]+$/.test(msg.close);
+    if (valid) {
+      answer = decide(
+        msg.asset as string,
+        msg.t as number,
+        BigInt(msg.open as string),
+        BigInt(msg.close as string),
+      );
+    }
   } catch {
     answer = { action: "hold" };
   }
